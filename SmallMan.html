@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>小人が住まうホワイトボード - Standalone</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Matter.js CDN -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+    <!-- Lucide Icons CDN -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            overscroll-behavior: none;
+            background-color: white;
+            font-family: sans-serif;
+        }
+        canvas {
+            display: block;
+            touch-action: none;
+        }
+    </style>
+</head>
+<body class="bg-white">
+
+    <div id="container" class="relative w-full h-screen overflow-hidden">
+        <canvas id="canvas" class="cursor-crosshair"></canvas>
+
+        <!-- UI Controls Overlay -->
+        <div class="absolute top-4 right-4 flex flex-col gap-4">
+            <div id="color-picker" class="flex bg-white/80 backdrop-blur-sm p-3 rounded-2xl shadow-lg border border-gray-100 gap-2">
+                <!-- Colors will be injected here -->
+            </div>
+
+            <button id="clear-btn" class="flex items-center justify-center gap-2 self-end bg-white/80 backdrop-blur-sm hover:bg-gray-100 p-3 rounded-2xl shadow-lg border border-gray-100 transition-colors text-gray-700 font-medium">
+                <i data-lucide="eraser" class="w-5 h-5"></i>
+                全消去
+            </button>
+        </div>
+    </div>
+
+    <script>
+        // --- Constants & Config ---
+        const THICKNESS = 12;
+        const MIN_DIST = 15;
+        const LINE_LIFETIME = 10000;
+        const PERSON_COLORS = ['#ef476f', '#ffd166', '#06d6a0', '#118ab2', '#fb8500'];
+        const LINE_COLORS = ['#2b2b2b', '#e63946', '#457b9d', '#2a9d8f'];
+
+        // --- Matter.js Setup ---
+        const { Engine, Runner, Bodies, Composite, Events, Body, Vector, Query } = Matter;
+        const engine = Engine.create({ gravity: { x: 0, y: 1.2, scale: 0.001 } });
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const container = document.getElementById('container');
+
+        let width, height;
+        let drawnPaths = []; // { color, path, createdAt, bodies }
+        let currentPath = [];
+        let isDrawing = false;
+        let currentColor = LINE_COLORS[0];
+        let peopleMap = new Map(); // id -> config
+
+        // --- Initialization ---
+        function init() {
+            lucide.createIcons();
+            setupColorPicker();
+            resize();
+            window.addEventListener('resize', resize);
+
+            // Start Physics
+            const runner = Runner.create();
+            Runner.run(runner, engine);
+
+            // Logic Loop
+            let frame = 0;
+            Events.on(engine, 'beforeUpdate', () => {
+                frame++;
+                const now = Date.now();
+
+                // Cleanup expired lines
+                drawnPaths = drawnPaths.filter(p => {
+                    if (now - p.createdAt > LINE_LIFETIME) {
+                        p.bodies.forEach(b => Composite.remove(engine.world, b));
+                        return false;
+                    }
+                    return true;
+                });
+
+                // Spawn people from LEFT
+                if (frame % 180 === 0 && peopleMap.size < 25) {
+                    spawnPerson(-30, height * 0.7);
+                }
+
+                // AI Logic
+                const bodies = Composite.allBodies(engine.world);
+                bodies.forEach(body => {
+                    if (body.label === 'person') {
+                        const config = peopleMap.get(body.id);
+                        if (config) {
+                            // Walking Logic
+                            if (Math.abs(body.velocity.x) < 2.5) {
+                                Body.applyForce(body, body.position, { x: 0.0006 * config.direction, y: 0 });
+                            }
+                            
+                            // Turn around if stuck
+                            if (Math.abs(body.velocity.x) < 0.1 && Math.abs(body.velocity.y) < 0.5) {
+                                if (Math.random() < 0.02) config.direction *= -1;
+                            }
+
+                            // Cleanup
+                            if (body.position.x > width + 100 || body.position.y > height + 200) {
+                                Composite.remove(engine.world, body);
+                                peopleMap.delete(body.id);
+                            }
+                            config.eyePhase += 0.15;
+                        }
+                    }
+                });
+            });
+
+            // Input Events
+            canvas.addEventListener('pointerdown', onDown);
+            canvas.addEventListener('pointermove', onMove);
+            window.addEventListener('pointerup', onUp);
+            document.getElementById('clear-btn').addEventListener('click', clearAll);
+
+            // Start rendering
+            requestAnimationFrame(render);
+
+            // Initial spawns
+            setTimeout(() => spawnPerson(-30, height * 0.5), 500);
+            setTimeout(() => spawnPerson(-30, height * 0.8), 1500);
+        }
+
+        function resize() {
+            width = container.clientWidth;
+            height = container.clientHeight;
+            canvas.width = width;
+            canvas.height = height;
+
+            // Update Ground
+            const oldGround = Composite.allBodies(engine.world).find(b => b.label === 'ground');
+            if (oldGround) Composite.remove(engine.world, oldGround);
+            const ground = Bodies.rectangle(width / 2, height + 10, width * 2, 40, { isStatic: true, label: 'ground', friction: 1 });
+            Composite.add(engine.world, ground);
+        }
+
+        function setupColorPicker() {
+            const picker = document.getElementById('color-picker');
+            LINE_COLORS.forEach(color => {
+                const btn = document.createElement('button');
+                btn.style.backgroundColor = color;
+                btn.className = `w-8 h-8 rounded-full shadow-sm transition-transform hover:scale-110 active:scale-95 ${color === currentColor ? 'ring-2 ring-offset-2 ring-gray-800 scale-110' : ''}`;
+                btn.onclick = () => {
+                    currentColor = color;
+                    document.querySelectorAll('#color-picker button').forEach(b => b.classList.remove('ring-2', 'ring-offset-2', 'ring-gray-800', 'scale-110'));
+                    btn.classList.add('ring-2', 'ring-offset-2', 'ring-gray-800', 'scale-110');
+                };
+                picker.appendChild(btn);
+            });
+        }
+
+        function spawnPerson(x, y) {
+            const body = Bodies.circle(x, y, 15, {
+                label: 'person',
+                restitution: 0.5,
+                friction: 0.1,
+                frictionAir: 0.015,
+                density: 0.001
+            });
+            peopleMap.set(body.id, {
+                direction: 1,
+                color: PERSON_COLORS[Math.floor(Math.random() * PERSON_COLORS.length)],
+                eyePhase: Math.random() * Math.PI * 2
+            });
+            Composite.add(engine.world, body);
+        }
+
+        // --- Interaction ---
+        function onDown(e) {
+            const rect = canvas.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+
+            // Jump logic
+            const person = Query.point(Composite.allBodies(engine.world), { x, y }).find(b => b.label === 'person');
+            if (person) {
+                Body.setVelocity(person, { x: person.velocity.x, y: -12 });
+                return;
+            }
+
+            isDrawing = true;
+            currentPath = [{ x, y }];
+        }
+
+        function onMove(e) {
+            if (!isDrawing) return;
+            const rect = canvas.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+            const last = currentPath[currentPath.length - 1];
+            if (Math.hypot(x - last.x, y - last.y) > MIN_DIST) {
+                currentPath.push({ x, y });
+            }
+        }
+
+        function onUp() {
+            if (!isDrawing) return;
+            isDrawing = false;
+            if (currentPath.length > 1) {
+                const bodies = [];
+                for (let i = 0; i < currentPath.length - 1; i++) {
+                    const p1 = currentPath[i], p2 = currentPath[i+1];
+                    const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+                    const angle = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+                    bodies.push(Bodies.rectangle(p1.x + (p2.x - p1.x) / 2, p1.y + (p2.y - p1.y) / 2, dist, THICKNESS, { isStatic: true, angle, friction: 0.9, label: 'line' }));
+                    bodies.push(Bodies.circle(p2.x, p2.y, THICKNESS / 2, { isStatic: true, friction: 0.9 }));
+                }
+                bodies.push(Bodies.circle(currentPath[0].x, currentPath[0].y, THICKNESS / 2, { isStatic: true, friction: 0.9 }));
+                Composite.add(engine.world, bodies);
+                drawnPaths.push({ color: currentColor, path: currentPath, createdAt: Date.now(), bodies });
+            }
+            currentPath = [];
+        }
+
+        function clearAll() {
+            drawnPaths.forEach(p => p.bodies.forEach(b => Composite.remove(engine.world, b)));
+            drawnPaths = [];
+        }
+
+        // --- Render Loop ---
+        function render() {
+            ctx.fillStyle = 'white';
+            ctx.fillRect(0, 0, width, height);
+            const now = Date.now();
+
+            // Draw Lines
+            drawnPaths.forEach(p => {
+                const opacity = Math.max(0, 1 - (now - p.createdAt) / LINE_LIFETIME);
+                ctx.save();
+                ctx.globalAlpha = opacity;
+                ctx.beginPath();
+                ctx.lineWidth = THICKNESS;
+                ctx.strokeStyle = p.color;
+                ctx.lineCap = 'round';
+                ctx.lineJoin = 'round';
+                ctx.moveTo(p.path[0].x, p.path[0].y);
+                p.path.forEach(pt => ctx.lineTo(pt.x, pt.y));
+                ctx.stroke();
+                ctx.restore();
+            });
+
+            // Preview
+            if (isDrawing && currentPath.length > 1) {
+                ctx.beginPath(); ctx.lineWidth = THICKNESS; ctx.strokeStyle = currentColor; ctx.lineCap = 'round';
+                ctx.moveTo(currentPath[0].x, currentPath[0].y);
+                currentPath.forEach(pt => ctx.lineTo(pt.x, pt.y));
+                ctx.stroke();
+            }
+
+            // Draw People
+            Composite.allBodies(engine.world).forEach(body => {
+                if (body.label === 'person') {
+                    const config = peopleMap.get(body.id);
+                    if (!config) return;
+                    ctx.save();
+                    ctx.translate(body.position.x, body.position.y);
+                    ctx.rotate(body.angle);
+                    ctx.fillStyle = config.color;
+                    ctx.beginPath(); ctx.arc(0, 0, 15, 0, Math.PI * 2); ctx.fill();
+                    
+                    const ex = config.direction * 5;
+                    ctx.fillStyle = 'white';
+                    ctx.beginPath(); ctx.arc(ex - 4, -4, 4, 0, Math.PI * 2); ctx.fill();
+                    ctx.beginPath(); ctx.arc(ex + 4, -4, 4, 0, Math.PI * 2); ctx.fill();
+                    
+                    if (Math.sin(config.eyePhase) < 0.95) {
+                        ctx.fillStyle = 'black';
+                        ctx.beginPath(); ctx.arc(ex - 4 + config.direction, -4, 2, 0, Math.PI * 2); ctx.fill();
+                        ctx.beginPath(); ctx.arc(ex + 4 + config.direction, -4, 2, 0, Math.PI * 2); ctx.fill();
+                    } else {
+                        ctx.strokeStyle = 'black'; ctx.lineWidth = 1;
+                        ctx.beginPath(); ctx.moveTo(ex - 6, -4); ctx.lineTo(ex - 2, -4); ctx.stroke();
+                        ctx.beginPath(); ctx.moveTo(ex + 2, -4); ctx.lineTo(ex + 6, -4); ctx.stroke();
+                    }
+                    ctx.restore();
+                }
+            });
+
+            requestAnimationFrame(render);
+        }
+
+        init();
+    </script>
+</body>
+</html>
